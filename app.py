@@ -8,6 +8,7 @@ Aucune transaction réelle : c'est une simulation ("paper trading").
 from datetime import datetime
 import sqlite3
 
+import altair as alt
 import pandas as pd
 import streamlit as st
 import yfinance as yf
@@ -18,7 +19,9 @@ CAPITAL_DEPART = 10_000.0  # € fictifs donnés à chaque joueur
 # Certaines bourses cotent en sous-unités (pence à Londres, etc.)
 SOUS_UNITES = {"GBp": ("GBP", 100), "GBX": ("GBP", 100), "ZAc": ("ZAR", 100), "ILA": ("ILS", 100)}
 
-PERIODES = {"5 jours": "5d", "1 mois": "1mo", "6 mois": "6mo", "1 an": "1y", "5 ans": "5y"}
+PERIODES = {"Aujourd'hui": "1d", "5 jours": "5d", "1 mois": "1mo", "6 mois": "6mo", "1 an": "1y", "5 ans": "5y"}
+# Précision des points : toutes les 5 min sur la journée, 30 min sur 5 jours, sinon un point par jour/semaine
+INTERVALLES = {"1d": "5m", "5d": "30m", "1mo": "1d", "6mo": "1d", "1y": "1d", "5y": "1wk"}
 
 # Colonnes ajoutées par rapport à la première version (migration automatique)
 COLONNES_AJOUTEES = {
@@ -162,10 +165,10 @@ def etat_marche(ticker):
     }.get(etat, "inconnu")
 
 
-@st.cache_data(ttl=600, show_spinner=False)
+@st.cache_data(ttl=120, show_spinner=False)
 def historique(ticker, periode):
     try:
-        h = yf.Ticker(ticker).history(period=periode)
+        h = yf.Ticker(ticker).history(period=periode, interval=INTERVALLES.get(periode, "1d"))
     except Exception:
         return pd.DataFrame()
     if h.empty:
@@ -446,7 +449,7 @@ with onglet_graphique:
         if choix:
             noms[choix[0]] = choix[1]
         titre = st.selectbox("Titre", tickers, format_func=lambda t: f"{noms.get(t, t)} ({t})")
-        periode = st.radio("Période", list(PERIODES), index=1, horizontal=True)
+        periode = st.radio("Période", list(PERIODES), index=0, horizontal=True)
         h = historique(titre, PERIODES[periode])
         if h.empty:
             st.warning("Historique indisponible pour ce titre.")
@@ -457,6 +460,19 @@ with onglet_graphique:
                 if not mes.empty:
                     pru = (mes["parts"] * mes["prix_investissement"]).sum() / mes["parts"].sum()
                     h["Mon prix d'achat moyen"] = pru
-            st.line_chart(h)
+            # Axe vertical ajusté aux prix (sinon il part de 0 et la courbe paraît plate)
+            donnees = h.reset_index()
+            colonne_date = donnees.columns[0]
+            donnees = donnees.melt(colonne_date, var_name="Série", value_name="Prix")
+            graphique = alt.Chart(donnees).mark_line().encode(
+                x=alt.X(f"{colonne_date}:T", title=None),
+                y=alt.Y("Prix:Q", scale=alt.Scale(zero=False), title=None),
+                color=alt.Color("Série:N", legend=alt.Legend(orient="bottom", title=None)),
+                tooltip=[alt.Tooltip(f"{colonne_date}:T", title="Date", format="%d/%m %H:%M"),
+                         "Série:N", alt.Tooltip("Prix:Q", format=".2f")],
+            ).interactive()
+            st.altair_chart(graphique)
             debut, fin = h.iloc[0, 0], h.iloc[-1, 0]
+            if periode == "Aujourd'hui":
+                st.caption(f"Séance du {h.index[-1]:%d/%m} (dernière séance si la bourse est fermée aujourd'hui).")
             st.caption(f"Variation sur la période : {(fin / debut - 1) * 100:+.2f} %")
