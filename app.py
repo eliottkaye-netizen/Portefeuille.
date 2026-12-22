@@ -6,7 +6,11 @@ de son portefeuille avec les autres dans un classement commun.
 Aucune transaction réelle : c'est une simulation ("paper trading").
 """
 from datetime import datetime
+import hashlib
+import hmac
+import secrets
 import sqlite3
+import time
 
 import altair as alt
 import pandas as pd
@@ -15,6 +19,10 @@ import yfinance as yf
 
 DB_PATH = "investissements.db"
 CAPITAL_DEPART = 10_000.0  # € fictifs donnés à chaque joueur
+
+MDP_LONGUEUR_MIN = 8
+ESSAIS_MAX = 5  # mots de passe faux à la suite avant blocage temporaire
+BLOCAGE_SECONDES = 60
 
 # Certaines bourses cotent en sous-unités (pence à Londres, etc.)
 SOUS_UNITES = {"GBp": ("GBP", 100), "GBX": ("GBP", 100), "ZAc": ("ZAR", 100), "ILA": ("ILS", 100)}
@@ -55,6 +63,16 @@ def initialise_base():
                 date_investissement TEXT NOT NULL
             )
         """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS joueurs (
+                pseudo TEXT PRIMARY KEY,
+                sel BLOB NOT NULL,
+                empreinte BLOB NOT NULL,
+                essais_rates INTEGER NOT NULL DEFAULT 0,
+                bloque_jusqua REAL NOT NULL DEFAULT 0,
+                date_creation TEXT NOT NULL
+            )
+        """)
         existantes = {row[1] for row in conn.execute("PRAGMA table_info(investissements)")}
         for colonne, definition in COLONNES_AJOUTEES.items():
             if colonne not in existantes:
@@ -77,13 +95,67 @@ def enregistrer_achat(pseudo, ticker, nom, euros, prix, devise, taux):
         )
 
 
-def enregistrer_vente(id_position, prix, taux, euros_recuperes):
+def enregistrer_vente(id_position, pseudo, prix, taux, euros_recuperes):
     with get_connexion() as conn:
         conn.execute(
             "UPDATE investissements SET statut='vendu', prix_vente=?, taux_change_vente=?, "
-            "euros_recuperes=?, date_vente=? WHERE id=? AND statut='ouvert'",
-            (prix, taux, euros_recuperes, datetime.now().isoformat(), id_position),
+            "euros_recuperes=?, date_vente=? WHERE id=? AND pseudo=? AND statut='ouvert'",
+            (prix, taux, euros_recuperes, datetime.now().isoformat(), id_position, pseudo),
         )
+
+
+# ---------------- Comptes joueurs ----------------
+
+def calculer_empreinte(mot_de_passe, sel):
+    """Empreinte irréversible : le mot de passe lui-même n'est jamais enregistré."""
+    return hashlib.scrypt(mot_de_passe.encode("utf-8"), salt=sel, n=2**14, r=8, p=1)
+
+
+def creer_compte(pseudo, mot_de_passe):
+    """Crée le compte. Renvoie un message d'erreur, ou None si tout va bien."""
+    if not pseudo:
+        return "Choisissez un pseudo."
+    if len(mot_de_passe) < MDP_LONGUEUR_MIN:
+        return f"Le mot de passe doit contenir au moins {MDP_LONGUEUR_MIN} caractères."
+    with get_connexion() as conn:
+        inscrits = {row[0] for row in conn.execute("SELECT pseudo FROM joueurs")}
+        anciens = {row[0] for row in conn.execute("SELECT DISTINCT pseudo FROM investissements")}
+        # Un joueur d'avant les mots de passe garde son pseudo exact ; sinon on refuse
+        # un pseudo qui ne diffère d'un autre que par les majuscules ("eliott" / "Eliott")
+        ressemblants = {p.casefold() for p in inscrits | anciens}
+        if pseudo in inscrits or (pseudo not in anciens and pseudo.casefold() in ressemblants):
+            return "Ce pseudo est déjà pris (respectez les majuscules si vous jouiez déjà)."
+        sel = secrets.token_bytes(16)
+        try:
+            conn.execute(
+                "INSERT INTO joueurs (pseudo, sel, empreinte, date_creation) VALUES (?,?,?,?)",
+                (pseudo, sel, calculer_empreinte(mot_de_passe, sel), datetime.now().isoformat()),
+            )
+        except sqlite3.IntegrityError:
+            return "Ce pseudo est déjà pris."
+    return None
+
+
+def verifier_connexion(pseudo, mot_de_passe):
+    """Renvoie un message d'erreur, ou None si le mot de passe est bon."""
+    with get_connexion() as conn:
+        compte = conn.execute(
+            "SELECT sel, empreinte, bloque_jusqua FROM joueurs WHERE pseudo=?", (pseudo,)
+        ).fetchone()
+        if compte is None:
+            return "Pseudo ou mot de passe incorrect."
+        sel, empreinte, bloque_jusqua = compte
+        if time.time() < bloque_jusqua:
+            return "Trop d'essais ratés. Réessayez dans une minute."
+        if hmac.compare_digest(calculer_empreinte(mot_de_passe, sel), empreinte):
+            conn.execute("UPDATE joueurs SET essais_rates=0, bloque_jusqua=0 WHERE pseudo=?", (pseudo,))
+            return None
+        conn.execute("UPDATE joueurs SET essais_rates=essais_rates+1 WHERE pseudo=?", (pseudo,))
+        conn.execute(
+            "UPDATE joueurs SET essais_rates=0, bloque_jusqua=? WHERE pseudo=? AND essais_rates>=?",
+            (time.time() + BLOCAGE_SECONDES, pseudo, ESSAIS_MAX),
+        )
+    return "Pseudo ou mot de passe incorrect."
 
 
 # ---------------- Cours de bourse (mis en cache) ----------------
@@ -257,6 +329,32 @@ def message_apres_rerun(texte):
     st.rerun()
 
 
+def afficher_connexion():
+    onglet_connexion, onglet_creation = st.tabs(["🔑 Se connecter", "🆕 Créer un compte"])
+    with onglet_connexion, st.form("connexion"):
+        pseudo = st.text_input("Pseudo", max_chars=20).strip()
+        mdp = st.text_input("Mot de passe", type="password", max_chars=100)
+        if st.form_submit_button("Se connecter", type="primary"):
+            erreur = verifier_connexion(pseudo, mdp)
+            if erreur:
+                st.error(erreur)
+            else:
+                st.session_state["joueur"] = pseudo
+                message_apres_rerun(f"👋 Bonjour {pseudo} !")
+    with onglet_creation, st.form("creation"):
+        pseudo = st.text_input("Pseudo", max_chars=20, placeholder="ex: Eliott").strip()
+        mdp = st.text_input(f"Mot de passe ({MDP_LONGUEUR_MIN} caractères minimum)", type="password", max_chars=100)
+        mdp2 = st.text_input("Confirmer le mot de passe", type="password", max_chars=100)
+        st.caption("Vous jouiez déjà ? Reprenez exactement le même pseudo pour retrouver votre portefeuille.")
+        if st.form_submit_button("Créer mon compte", type="primary"):
+            erreur = "Les deux mots de passe sont différents." if mdp != mdp2 else creer_compte(pseudo, mdp)
+            if erreur:
+                st.error(erreur)
+            else:
+                st.session_state["joueur"] = pseudo
+                message_apres_rerun(f"✅ Compte créé. Bienvenue {pseudo} !")
+
+
 # ---------------- Interface ----------------
 
 st.set_page_config(page_title="Portefeuille virtuel", page_icon="📈", layout="wide")
@@ -274,10 +372,17 @@ if "flash" in st.session_state:
 
 df = charger_positions()
 
-pseudo = st.text_input("Votre pseudo", max_chars=20, placeholder="ex: Eliott", key="pseudo").strip()
+# Pseudo du joueur connecté (None pour un visiteur) : seule la connexion peut le définir
+pseudo = st.session_state.get("joueur")
 cash = liquidites(df, pseudo) if pseudo else None
 if pseudo:
-    st.metric("Liquidités disponibles", eur(cash))
+    c1, c2 = st.columns([4, 1])
+    c1.metric(f"Liquidités disponibles de {pseudo}", eur(cash))
+    if c2.button("Se déconnecter"):
+        del st.session_state["joueur"]
+        st.rerun()
+else:
+    afficher_connexion()
 
 onglet_investir, onglet_portefeuille, onglet_classement, onglet_graphique = st.tabs(
     ["💰 Investir", "💼 Mon portefeuille", "🏆 Classement", "📊 Graphiques"]
@@ -312,7 +417,7 @@ with onglet_investir:
             c3.metric("Bourse", etat_marche(choix[0]))
 
     if not pseudo:
-        st.info("Indiquez votre pseudo en haut pour investir.")
+        st.info("Connectez-vous en haut pour investir.")
     elif cash < 1:
         st.warning("Vous n'avez plus de liquidités. Vendez une position pour réinvestir.")
     else:
@@ -331,7 +436,7 @@ dfv = valoriser(df) if not df.empty else df
 # ----- Mon portefeuille -----
 with onglet_portefeuille:
     if not pseudo:
-        st.info("Indiquez votre pseudo en haut pour voir votre portefeuille.")
+        st.info("Connectez-vous en haut pour voir votre portefeuille.")
     else:
         mes = dfv[dfv["pseudo"] == pseudo] if not dfv.empty else dfv
         ouvertes = mes[mes["statut"] == "ouvert"] if not mes.empty else mes
@@ -364,7 +469,7 @@ with onglet_portefeuille:
                         else:
                             prix, devise, taux = infos_vente
                             recupere = pos["parts"] * prix * taux
-                            enregistrer_vente(int(pos["id"]), prix, taux, recupere)
+                            enregistrer_vente(int(pos["id"]), pseudo, prix, taux, recupere)
                             gain = recupere - pos["euros_investis"]
                             message_apres_rerun(
                                 f"💸 {pos['nom_affiche'] or pos['ticker']} vendu pour {eur(recupere)} "
